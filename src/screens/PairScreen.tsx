@@ -33,7 +33,7 @@ export function PairScreen({ onPaired, onClose, purpose = 'pos' }: PairScreenPro
     if (!supported) {
       try {
         const parsed = JSON.parse(value);
-        supported = purpose === 'telegram' ? parsed?.type === 'smart_pos_telegram' && parsed?.version === 1 : parsed?.version === 2 && typeof parsed.id === 'string' && typeof parsed.name === 'string' && typeof parsed.url === 'string' && /^wss?:\/\//i.test(parsed.url);
+        supported = purpose === 'telegram' ? parsed?.type === 'smart_pos_telegram' && (parsed?.version === 1 || parsed?.version === 2) : parsed?.version === 2 && typeof parsed.id === 'string' && typeof parsed.name === 'string' && typeof parsed.url === 'string' && /^wss?:\/\//i.test(parsed.url);
       } catch { /* Invalid QR contents are handled below without displaying them. */ }
     }
     if (!supported) {
