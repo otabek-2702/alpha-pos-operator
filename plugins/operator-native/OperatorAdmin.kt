@@ -57,6 +57,8 @@ class OperatorAdmin(
       "/pos_holat" -> backend.statusText()
       "/pos_chiqish" -> { backend.save(null); prefs.edit().remove("pos_pending").remove("pos_pick").apply(); "✅ POS hisobi telefondan o‘chirildi. Chek raqamlari va mijoz tarixi endi qo‘shilmaydi." }
       "/pos_server" -> posServer(argument)
+      "/yangilash" -> updateNow()
+      "/yangilash_holat" -> updateText(OperatorUpdater.status(context))
       "/boshqaruv", "/admin" -> HELP
       else -> null
     }
@@ -311,6 +313,39 @@ class OperatorAdmin(
     }
   }
 
+  /** /yangilash: check GitHub now; a newer build downloads and installs between calls, as usual. */
+  private fun updateNow(): String {
+    val before = OperatorUpdater.status(context).optLong("lastCheckAt")
+    OperatorUpdater.requestCheck(context)
+    CallBridgeForegroundService.instance?.checkUpdateNow()
+    // Wait briefly for the check itself so the reply can say whether there is something new.
+    val deadline = System.currentTimeMillis() + 20_000L
+    var status = OperatorUpdater.status(context)
+    while (System.currentTimeMillis() < deadline && (status.optLong("lastCheckAt") == before || status.optString("state") == "checking")) {
+      Thread.sleep(1_000L)
+      status = OperatorUpdater.status(context)
+    }
+    return "🔄 <b>Yangilanish tekshirildi</b>\n" + updateText(status)
+  }
+
+  private fun updateText(status: org.json.JSONObject): String {
+    val installed = status.optString("installedName")
+    val latest = status.optString("latestName").takeIf { it.isNotBlank() && status.optLong("latestCode") > status.optLong("installedCode") }
+    val size = status.optLong("size")
+    val state = when (status.optString("state")) {
+      "checking" -> "⏳ Tekshirilmoqda… Natija: /yangilash_holat"
+      "downloading" -> "⬇️ ${e(latest ?: "")} yuklab olinmoqda" + (if (size > 0) " · ${status.optLong("downloaded") * 100 / size}%" else "")
+      "ready" -> "⏳ ${e(latest ?: "")} yuklab olindi; qo‘ng‘iroq bo‘lmagan paytda (1 daqiqa jimlikdan keyin) o‘rnatiladi"
+      "installing" -> "⚙️ ${e(latest ?: "")} o‘rnatilmoqda; ilova bir necha soniyaga qayta ishga tushadi"
+      "waiting_user" -> "📱 Telefonda o‘rnatishni tasdiqlash kerak" + (status.optString("error").takeIf { it.isNotBlank() }?.let { ": ${e(it)}" } ?: "")
+      "error" -> "⚠️ ${e(status.optString("error").ifBlank { "Yangilanishda xato" })}. Keyinroq qayta urinib ko‘riladi"
+      else -> if (latest != null) "⬇️ ${e(latest)} topildi, yuklab olish boshlanadi" else "✅ Eng yangi versiya o‘rnatilgan"
+    }
+    val lines = mutableListOf("📲 O‘rnatilgan: <b>${e(installed)}</b>", state)
+    if (!status.optBoolean("canInstallPackages")) lines.add("⚠️ “Noma’lum ilovalarni o‘rnatish” ruxsati yo‘q: telefonda tasdiqlash so‘raladi.")
+    return lines.joinToString("\n")
+  }
+
   private fun storageText(): String {
     val free = OperatorRecordings.freeBytes()
     val total = OperatorRecordings.totalBytes()
@@ -335,6 +370,7 @@ class OperatorAdmin(
       "/vaqt menejer 2 · /vaqt yoqotilgan 5 · /vaqt sms 50\n" +
       "/vaqt saqlash 3 — yuborilgan yozuvlarni telefondan necha kundan keyin o‘chirish (0 = darhol)\n" +
       "/xotira — telefon xotirasi\n" +
+      "/yangilash — ilovani hozir yangilash · /yangilash_holat\n" +
       "/pos_login — POS serveriga ulanish (chek raqami, mijoz tarixi) · /pos_holat · /pos_chiqish · /pos_server 192.168.1.10\n" +
       "/holat · /hisobot · /raqam 901234567"
   }
