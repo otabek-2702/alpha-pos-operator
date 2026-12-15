@@ -37,6 +37,16 @@ data class OperatorCallView(
   val callbackForAt: Long? = null,
   /** Name saved in the operator phone's contacts, preferred over the POS customer name. */
   val contactName: String? = null,
+  /** From the POS backend (2.3.0): receipt number (display_id), total, status and payment of the call's order. */
+  val receipt: Long? = null,
+  val orderTotal: Long? = null,
+  val orderStatus: String? = null,
+  val orderPaid: Boolean? = null,
+  /** From the POS backend: the caller's earlier orders (null = not looked up). */
+  val customerOrders: Int? = null,
+  val customerMoreOrders: Boolean = false,
+  val customerLastOrderAt: Long? = null,
+  val customerSpent: Long = 0,
 )
 
 data class OperatorLostEntry(val phone: String, val name: String?, val at: Long, val link: String?)
@@ -64,6 +74,12 @@ data class OperatorShiftSummary(
   val closedCalls: Int = 0,
   val closedMissed: Int = 0,
   val closedSms: Int = 0,
+  /** Incoming answered calls (the base of the order rate). */
+  val answeredIncoming: Int = 0,
+  /** Sum of the shift's call orders known to the POS backend (cancelled excluded). */
+  val orderTotal: Long = 0,
+  /** Answered incoming calls (20 s or longer) without an order. */
+  val withoutOrder: List<OperatorLostEntry> = emptyList(),
 )
 
 /** Pure Uzbek report texts (Telegram HTML) and lifecycle decisions. Only status circles carry colour. */
@@ -233,7 +249,8 @@ object OperatorReports {
       else -> Unit
     }
     call.managerAlertAt?.takeIf { missed }?.let { lines.add("Menejerlarga xabar berildi ${OperatorSchedule.clock(it, tz)}") }
-    call.orderId?.let { lines.add("Buyurtma: #${esc(it.take(40))}") }
+    OperatorOrders.orderLine(call)?.let { lines.add(it) }
+    if (call.direction == "in") OperatorOrders.customerLine(call)?.let { lines.add(it) }
     if (!call.timingObserved) lines.add("<i>Aniq vaqt kuzatilmagan</i>")
     lines.add(tags(listOf(tag(status)), call.startedAt, tz, call.shiftIndex.takeIf { !call.closed }, managers))
     return lines.joinToString("\n").take(4000)
@@ -346,7 +363,16 @@ object OperatorReports {
     }
     if (s.lost.size > 30) lines.add("  … yana ${s.lost.size - 30} ta")
     lines.add("⚪ Chiquvchi: ${s.outgoing} (suhbat bo‘lgan ${s.outgoingTalked}) · ⚫ Bloklangan: ${s.blocked}")
-    lines.add("Buyurtma bilan tugagan: ${s.orders}")
+    val rate = if (s.answeredIncoming > 0) " (${s.orders * 100 / s.answeredIncoming}%)" else ""
+    lines.add("Buyurtma bilan tugagan: ${s.orders}$rate" + if (s.orderTotal > 0) " · ${OperatorOrders.money(s.orderTotal)}" else "")
+    if (s.withoutOrder.isNotEmpty()) {
+      lines.add("🟠 Buyurtmasiz qabul qilingan: ${s.withoutOrder.size}")
+      for (entry in s.withoutOrder.take(15)) {
+        val label = esc(phone(entry.phone)) + (entry.name?.takeIf { it.isNotBlank() }?.let { " (${esc(it.take(40))})" } ?: "")
+        lines.add("  • " + (entry.link?.let { "<a href=\"${esc(it)}\">$label</a>" } ?: label) + " · ${OperatorSchedule.clock(entry.at, tz)}")
+      }
+      if (s.withoutOrder.size > 15) lines.add("  … yana ${s.withoutOrder.size - 15} ta")
+    }
     lines.add("Jami suhbat: ${duration(s.talkSeconds)}")
     val busiest = s.perHour.entries.filter { it.value > 0 }.sortedWith(compareByDescending<Map.Entry<Int, Int>> { it.value }.thenBy { it.key }).take(3)
     if (busiest.isNotEmpty()) lines.add("Eng band soatlar: " + busiest.joinToString(", ") { String.format(Locale.ROOT, "%02d:00 (%d)", it.key, it.value) })
@@ -372,7 +398,7 @@ object OperatorReports {
     val icon = when (call?.direction) { "out" -> "📤"; "in" -> "📥"; else -> "🎙" }
     val facts = mutableListOf("$icon ${OperatorSchedule.clock(at, tz)}")
     if (call != null && call.talkSeconds > 0) facts.add(duration(call.talkSeconds))
-    call?.orderId?.let { facts.add("🧾 #${esc(it.take(40))}") }
+    call?.let { OperatorOrders.shortOrder(it) }?.let { facts.add(it) }
     lines.add(facts.joinToString(" · "))
     lines.add(tags(listOfNotNull("ovoz", extraTag), at, tz, null))
     val number = compactPhone(call?.phone) ?: compactPhone(filePhone)

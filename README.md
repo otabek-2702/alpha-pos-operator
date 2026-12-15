@@ -56,6 +56,18 @@ credentials may need one initial rescan.
   With less than 1 GB free, confirmed recordings go after 30 minutes. Unsent,
   pre-setup or changed files are never deleted. Resends reuse Telegram's
   `file_id`. `/xotira` and `/holat` show free storage.
+- **POS backend data** (2.3.0, `OperatorBackend.kt`, `OperatorOrders.kt`): the
+  phone reads the same LAN backend the POS uses (`http://<host>:8000`; the POS
+  app itself is not changed). The owner sends `/pos_login`, picks a user from
+  the public `GET /cashiers` list and sends its PIN; the bot deletes the PIN
+  message and the phone keeps it encrypted outside the app config
+  (`OperatorRuntimeStore.saveSecret`). `/clients/lookup` and `/orders/{id}`
+  add the receipt number (`display_id`), total, paid/cancelled state, orders
+  typed in without the call popup (created from 2 min before the call to
+  30 min after it) and the caller's history (🆕 new / 🔁 N orders, last, total).
+  Shift reports add the order rate, order value and answered calls without an
+  order. A rejected PIN stops lookups and alerts the owner once. `/pos_holat`,
+  `/pos_chiqish`, `/pos_server <ip>`. Use a cashier account.
 - **Recordings** are sent with `sendAudio` (Telegram's inline player, no
   transcoding) as `+998…_yymmdd_hhmmss.m4a`, captioned with the managers on duty,
   direction, length, order, `#ovozDDMMYY` and the caller with the contact name.

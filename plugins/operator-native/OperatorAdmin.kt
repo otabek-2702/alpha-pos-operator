@@ -15,6 +15,7 @@ class OperatorAdmin(
   private val bot: OperatorTelegram.Transport,
   private val managerChats: () -> Map<String, String>,
   private val onChanged: () -> Unit,
+  private val backend: OperatorBackend,
 ) {
   private val prefs = context.getSharedPreferences("operator_admin_v1", Context.MODE_PRIVATE)
   private val tz: TimeZone get() = TimeZone.getDefault()
@@ -51,6 +52,11 @@ class OperatorAdmin(
       "/yopiq_sms" -> closedSms(argument)
       "/vaqt" -> timing(argument)
       "/xotira" -> storageText()
+      "/pos_login" -> posLogin(s, argument)
+      "/pos_bekor" -> { prefs.edit().remove("pos_pending").apply(); "Bekor qilindi." }
+      "/pos_holat" -> backend.statusText()
+      "/pos_chiqish" -> { backend.save(null); prefs.edit().remove("pos_pending").remove("pos_pick").apply(); "✅ POS hisobi telefondan o‘chirildi. Chek raqamlari va mijoz tarixi endi qo‘shilmaydi." }
+      "/pos_server" -> posServer(argument)
       "/boshqaruv", "/admin" -> HELP
       else -> null
     }
@@ -241,6 +247,70 @@ class OperatorAdmin(
     return "✅ $text."
   }
 
+  /** /pos_login: list the POS staff; /pos_login N: pick one and wait for its PIN. */
+  private fun posLogin(s: OperatorSettings, argument: String): String {
+    val pick = try { JSONObject(prefs.getString("pos_pick", "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
+    val n = argument.trim().toIntOrNull()
+    if (n == null) {
+      val host = backend.findHost(s.config)
+        ?: throw IllegalArgumentException("POS serveri topilmadi. Telefon kafe Wi-Fi tarmog‘ida bo‘lishi kerak. Manzilni qo‘lda kiritish: /pos_server 192.168.1.10")
+      val users = backend.users(host).take(40)
+      require(users.isNotEmpty()) { "POS serverida foydalanuvchilar topilmadi" }
+      val list = JSONArray()
+      users.forEach { list.put(JSONObject().put("id", it.id).put("name", it.name).put("role", it.role)) }
+      prefs.edit().putString("pos_pick", JSONObject().put("host", host).put("users", list).put("at", System.currentTimeMillis()).toString()).apply()
+      val lines = mutableListOf("🔌 <b>POS foydalanuvchisini tanlang</b> (server <code>${e(host)}</code>):")
+      users.forEachIndexed { i, u -> lines.add("${i + 1}. ${e(u.name)} — ${OperatorOrders.roleLabel(u.role)}") }
+      lines.add("")
+      lines.add("Tanlash: <code>/pos_login 1</code>. Faqat buyurtmalarni o‘qish uchun <b>kassir</b> hisobini tanlash tavsiya etiladi.")
+      return lines.joinToString("\n")
+    }
+    val users = pick.optJSONArray("users")
+    require(users != null && System.currentTimeMillis() - pick.optLong("at") < 15 * 60_000L) { "Avval ro‘yxatni oching: /pos_login" }
+    require(n in 1..users.length()) { "Bunday tartib raqam yo‘q. Ro‘yxat: /pos_login" }
+    val user = users.getJSONObject(n - 1)
+    prefs.edit().putString("pos_pending", JSONObject().put("host", pick.getString("host")).put("id", user.getLong("id"))
+      .put("name", user.optString("name")).put("role", user.optString("role")).put("at", System.currentTimeMillis()).toString()).apply()
+    return "🔐 <b>${e(user.optString("name"))}</b> PIN kodini shu yerga yozing (faqat raqamlar).\n" +
+      "Xabaringiz tekshirilgach darhol o‘chiriladi. Bekor qilish: /pos_bekor"
+  }
+
+  private fun posServer(argument: String): String {
+    val value = argument.trim()
+    if (value.isEmpty() || value.lowercase() in setOf("avto", "auto")) { backend.setManualHost(null); return "✅ POS server manzili avtomatik aniqlanadi." }
+    require(Regex("""[A-Za-z0-9.-]{3,64}(:[0-9]{2,5})?""").matches(value)) { "Manzil noto‘g‘ri. Masalan: /pos_server 192.168.1.10" }
+    val users = try { backend.users(value) } catch (_: Exception) { null }
+      ?: throw IllegalArgumentException("$value manzilida POS serveri javob bermadi (port ${OperatorBackend.PORT}).")
+    backend.setManualHost(value)
+    return "✅ POS server: <code>${e(value)}</code> (${users.size} ta foydalanuvchi). Endi: /pos_login"
+  }
+
+  /**
+   * A plain-text message from an owner chat: the PIN while a /pos_login choice is waiting.
+   * The message is deleted whatever happens. Returns the reply, or null when nothing was waiting.
+   */
+  fun handlePlain(chatId: String, messageId: Long, text: String, deleteMessage: (String, Long) -> Unit): String? {
+    val raw = prefs.getString("pos_pending", null) ?: return null
+    val pending = try { JSONObject(raw) } catch (_: Exception) { return null }
+    if (System.currentTimeMillis() - pending.optLong("at") > 10 * 60_000L) { prefs.edit().remove("pos_pending").apply(); return null }
+    try { deleteMessage(chatId, messageId) } catch (_: Exception) { }
+    val pin = text.trim()
+    if (!Regex("[0-9]{3,10}").matches(pin)) return "PIN faqat raqamlardan iborat bo‘lsin. Qayta yozing yoki /pos_bekor"
+    val host = pending.getString("host")
+    val name = pending.optString("name")
+    return try {
+      backend.authenticate(host, pending.getLong("id"), pin)
+      backend.save(OperatorBackend.Login(host, pending.getLong("id"), name, pending.optString("role"), pin))
+      prefs.edit().remove("pos_pending").remove("pos_pick").apply()
+      "✅ Ulandi: <b>${e(name)}</b> (${OperatorOrders.roleLabel(pending.optString("role"))}).\n" +
+        "Qo‘ng‘iroq hisobotlariga chek raqami, summa va mijoz tarixi qo‘shiladi. Holat: /pos_holat"
+    } catch (_: OperatorBackend.AuthException) {
+      "❌ PIN noto‘g‘ri. Qayta yozing yoki /pos_bekor"
+    } catch (_: Exception) {
+      "⚠️ POS serveri javob bermadi. Telefon kafe Wi-Fi tarmog‘idami? Qayta yozing yoki /pos_bekor"
+    }
+  }
+
   private fun storageText(): String {
     val free = OperatorRecordings.freeBytes()
     val total = OperatorRecordings.totalBytes()
@@ -265,6 +335,7 @@ class OperatorAdmin(
       "/vaqt menejer 2 · /vaqt yoqotilgan 5 · /vaqt sms 50\n" +
       "/vaqt saqlash 3 — yuborilgan yozuvlarni telefondan necha kundan keyin o‘chirish (0 = darhol)\n" +
       "/xotira — telefon xotirasi\n" +
+      "/pos_login — POS serveriga ulanish (chek raqami, mijoz tarixi) · /pos_holat · /pos_chiqish · /pos_server 192.168.1.10\n" +
       "/holat · /hisobot · /raqam 901234567"
   }
 }

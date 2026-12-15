@@ -160,6 +160,41 @@ fun main() {
     "#ovoz081226 #eski081226" in oldCaption)
   val fixedCaption = r.recordingCaptionHtml(samsungName, started, null, tz, header = r.CORRECTED_RECORDING_HEADER)
   expect("corrected recordings say so", fixedCaption.startsWith("♻️ <b>Tuzatildi</b>"))
+  // ---- 2.3.0: POS backend data ----
+  val o = OperatorOrders
+  expect("amounts", o.amount("125000.00") == 125_000L && o.amount(98500) == 98_500L && o.amount(null) == 0L && o.amount("x") == 0L)
+  expect("money", o.money(125_000) == "125 000 so‘m" && o.money(1_400_000) == "1,4 mln so‘m" && o.money(2_000_000) == "2 mln so‘m")
+  val utc = TimeZone.getTimeZone("UTC")
+  expect("ISO time in UTC", o.time("2026-12-15T09:54:39.000000Z", tz) == o.time("2026-12-15 09:54:39", utc))
+  expect("local backend time", o.time("2026-12-15 09:54:39", tz) == at(2026, 12, 15, 9, 54, 39) && o.time(null, tz) == null && o.time("bad", tz) == null)
+  expect("offset time", o.time("2026-12-15T09:54:39+05:00", utc) == o.time("2026-12-15T04:54:39Z", utc))
+  val callStart = at(2026, 12, 15, 12, 0)
+  val history = listOf(
+    BackendOrder(1, 101, "PAID", 100_000, true, at(2026, 12, 12, 13, 0)),
+    BackendOrder(2, 102, "CANCELLED", 50_000, false, at(2026, 12, 13, 13, 0)),
+    BackendOrder(3, 103, "PAID", 60_000, true, at(2026, 12, 14, 13, 0)),
+    BackendOrder(4, 127, "PREPARING", 125_000, false, at(2026, 12, 15, 12, 4)),
+  )
+  val stats = o.customerStats(history, callStart, 4)
+  expect("customer stats skip cancelled and this call's order", stats.orders == 2 && stats.spent == 160_000L && stats.lastOrderAt == at(2026, 12, 14, 13, 0) && !stats.more)
+  expect("order typed in after the call is matched", o.matchOrder(history, callStart, callStart + 60_000, emptySet())?.receipt == 127L)
+  expect("an order linked to another call is not reused", o.matchOrder(history, callStart, callStart + 60_000, setOf("4")) == null)
+  expect("orders long after the call are not matched", o.matchOrder(history, callStart - 3 * 3_600_000L, callStart - 3 * 3_600_000L + 60_000, emptySet()) == null)
+  expect("settled orders", o.isSettled(history[0]) && o.isSettled(history[1]) && !o.isSettled(history[3]))
+  val withOrder = missed.copy(outcome = "answered", talkSeconds = 60, orderId = "4", receipt = 127, orderTotal = 125_000, orderStatus = "PREPARING", orderPaid = false,
+    customerOrders = 2, customerLastOrderAt = at(2026, 9, 14, 13, 0), customerSpent = 160_000)
+  val enriched = r.callHtml(withOrder, tz)
+  expect("receipt line", "🧾 Chek №127 · 125 000 so‘m" in enriched && "Buyurtma: #4" !in enriched)
+  expect("customer line", "🔁 Doimiy mijoz: 2 ta buyurtma · oxirgi 3 kun oldin · jami 160 000 so‘m" in enriched)
+  expect("paid and cancelled", "✅ to‘langan" in r.callHtml(withOrder.copy(orderPaid = true, orderStatus = "PAID"), tz) &&
+    "❌ bekor qilindi" in r.callHtml(withOrder.copy(orderStatus = "CANCELLED"), tz))
+  expect("new customer", "🆕 Yangi mijoz" in r.callHtml(withOrder.copy(customerOrders = 0), tz))
+  expect("no lookup, no customer line", r.callHtml(missed.copy(outcome = "answered", talkSeconds = 60), tz).let { "Doimiy mijoz" !in it && "Yangi mijoz" !in it })
+  expect("caption with receipt", "🧾 №127 · 125 000 so‘m" in r.recordingCaptionHtml(samsungName, started, withOrder, tz))
+  val rated = r.shiftReportHtml(summary.copy(answeredIncoming = 50, orderTotal = 3_200_000,
+    withoutOrder = listOf(OperatorLostEntry("998901234567", "Aziz", started, null))), tz)
+  expect("order rate and value", "Buyurtma bilan tugagan: 40 (80%) · 3,2 mln so‘m" in rated)
+  expect("calls without an order", "🟠 Buyurtmasiz qabul qilingan: 1" in rated && "  • +998 90 123 45 67 (Aziz) · 14:32" in rated)
   expect("a number starting with 20 is not a stamp", r.parseRecordingName("Qo‘ng‘iroqni yozib olish +998201234567_261215_095439.m4a", tz).first == "+998201234567")
   println("$checks operator schedule and report checks passed")
 }

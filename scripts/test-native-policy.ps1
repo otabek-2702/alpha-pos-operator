@@ -29,6 +29,7 @@ $sources = @(
     'plugins\operator-native\OperatorUpdatePolicy.kt',
     'plugins\operator-native\OperatorSchedule.kt',
     'plugins\operator-native\OperatorReports.kt',
+    'plugins\operator-native\OperatorOrders.kt',
     'tests\native\OperatorRecordingPolicyTest.kt',
     'tests\native\OperatorOperationsTest.kt'
 ) | ForEach-Object { Join-Path $projectRoot $_ }

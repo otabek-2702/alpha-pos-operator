@@ -87,7 +87,10 @@ class OperatorSupervisor(private val context: Context, private val history: Oper
   private val bot = OperatorTelegram.HttpTransport()
   /** Called after an owner changed the configuration through the bot. */
   @Volatile var configChanged: (() -> Unit)? = null
-  private val admin = OperatorAdmin(context, bot, { managerChats() }, { configChanged?.invoke() })
+  /** POS backend on the cafe network (2.3.0): receipts, totals and customer history. */
+  val backend = OperatorBackend(context)
+  private val backendSync = OperatorBackendSync(context, backend, history)
+  private val admin = OperatorAdmin(context, bot, { managerChats() }, { configChanged?.invoke() }, backend)
   private val prefs = context.getSharedPreferences("operator_supervisor_v1", Context.MODE_PRIVATE)
   private val tz: TimeZone get() = TimeZone.getDefault()
   @Volatile private var environment = OperatorEnvironment(false, emptyList(), true, "")
@@ -184,6 +187,8 @@ class OperatorSupervisor(private val context: Context, private val history: Oper
     step { deliverRecordings(s, now) }
     step { shiftReports(s, now) }
     step { health(s, now) }
+    step { backendSync.tick(now) }
+    step { backend.takeAlert()?.let { telegram.post("pos:alert:$now", listOf(OperatorAdmin.OWNER_CHAT), it, 1, editable = false) } }
     step { OperatorUpdater.takeReport(context)?.let { text ->
       val chats = listOf(s.statsChat.ifBlank { s.recordingsChat }, s.backupChat).filter { it.isNotBlank() }
       telegram.post("update:$now", chats, text, 1, editable = false)
@@ -370,6 +375,10 @@ class OperatorSupervisor(private val context: Context, private val history: Oper
       talkSeconds = calls.sumOf { it.talkSeconds }, perHour = perHour, orders = calls.count { it.orderId != null },
       serviceUptimePercent = serviceUptime(slot, until), posUptimePercent = posUptime(slot),
       closedCalls = closed.size, closedMissed = closed.count { OperatorReports.isMissed(it) }, closedSms = closed.count { it.smsSentAt != null },
+      answeredIncoming = answered.count { it.direction == "in" },
+      orderTotal = calls.filter { it.orderId != null && !OperatorOrders.isCancelled(it.orderStatus) }.sumOf { it.orderTotal ?: 0L },
+      withoutOrder = answered.filter { it.direction == "in" && it.orderId == null && it.talkSeconds >= 20 }
+        .map { OperatorLostEntry(it.phone, OperatorReports.displayName(it), it.startedAt, telegram.messageLink("call:${it.id}", s.statsChat)) },
     )
   }
 
@@ -533,9 +542,17 @@ class OperatorSupervisor(private val context: Context, private val history: Oper
 
   private fun handleMessage(s: OperatorSettings, message: JSONObject) {
     val text = message.optString("text").trim()
-    if (!text.startsWith("/")) return
     val chat = message.optJSONObject("chat") ?: return
     val chatId = chat.optLong("id").toString()
+    if (!text.startsWith("/")) {
+      // Only an owner's private chat, and only while a /pos_login PIN is awaited.
+      if (text.isNotEmpty() && chat.optString("type") == "private" && admin.isAdmin(s, chatId)) {
+        admin.handlePlain(chatId, message.optLong("message_id"), text) { chatToClean, id ->
+          bot.json(s.token, "deleteMessage", JSONObject().put("chat_id", chatToClean).put("message_id", id))
+        }?.let { reply -> telegram.post("pin:$chatId:${message.optLong("message_id")}", listOf(chatId), reply, 1, editable = false) }
+      }
+      return
+    }
     val word = text.substringBefore(' ')
     val addressed = word.substringAfter('@', "")
     if (addressed.isNotEmpty() && !addressed.equals(botUsername(), ignoreCase = true)) return
@@ -603,6 +620,7 @@ class OperatorSupervisor(private val context: Context, private val history: Oper
     val lost = today.count { OperatorReports.status(it) == OperatorCallStatus.LOST }
     lines.add("Bugun: ${today.size} qo‘ng‘iroq" + if (lost > 0) " · 🔴 $lost yo‘qotilgan" else "")
     telegram.lastError()?.let { lines.add("🟡 ${OperatorReports.esc(it)}") }
+    if (backend.login() != null) lines.add(backend.statusText())
     return lines.joinToString("\n")
   }
 

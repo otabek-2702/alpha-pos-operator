@@ -44,6 +44,26 @@ object OperatorRuntimeStore {
     check(prefs(context).edit().putString("config", Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" + Base64.encodeToString(ciphertext, Base64.NO_WRAP)).commit())
   }
 
+  /** A separately encrypted secret (e.g. the POS backend PIN) that never reaches JS or the app config. */
+  @Synchronized fun secret(context: Context, name: String): JSONObject? {
+    val encoded = prefs(context).getString("secret:$name", null) ?: return null
+    return try {
+      val parts = encoded.split(":", limit = 2)
+      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+      cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP)))
+      JSONObject(String(cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), Charsets.UTF_8))
+    } catch (_: Exception) { null }
+  }
+
+  /** Stores [value] encrypted under [name]; null removes it. */
+  @Synchronized fun saveSecret(context: Context, name: String, value: JSONObject?) {
+    if (value == null) { check(prefs(context).edit().remove("secret:$name").commit()); return }
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(Cipher.ENCRYPT_MODE, key())
+    val ciphertext = cipher.doFinal(value.toString().toByteArray(Charsets.UTF_8))
+    check(prefs(context).edit().putString("secret:$name", Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" + Base64.encodeToString(ciphertext, Base64.NO_WRAP)).commit())
+  }
+
   fun shouldRun(config: JSONObject): Boolean = config.optBoolean("enabled", true) &&
     ((config.optJSONArray("targets")?.length() ?: 0) > 0 || config.optJSONObject("telegram")?.optBoolean("enabled", false) == true || config.optJSONObject("telegram")?.optBoolean("sendCallStats", false) == true)
 

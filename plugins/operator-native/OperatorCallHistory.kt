@@ -516,6 +516,12 @@ class OperatorCallHistory(private val context: Context) : SQLiteOpenHelper(conte
         callIndexToday = r.optInt("callIndexToday", 1), missedToday = r.optInt("missedToday", 0),
         orderId = r.optString("orderId").takeIf { it.isNotBlank() && !r.isNull("orderId") },
         smsSentAt = longOrNull(r, "smsSentAt"), callbackForAt = longOrNull(r, "callbackForAt"),
+        receipt = longOrNull(r, "receipt"), orderTotal = longOrNull(r, "orderTotal"),
+        orderStatus = r.optString("orderStatus").takeIf { it.isNotBlank() && !r.isNull("orderStatus") },
+        orderPaid = if (r.has("orderPaid") && !r.isNull("orderPaid")) r.optBoolean("orderPaid") else null,
+        customerOrders = if (r.has("customerOrders") && !r.isNull("customerOrders")) r.optInt("customerOrders") else null,
+        customerMoreOrders = r.optBoolean("customerMoreOrders", false), customerLastOrderAt = longOrNull(r, "customerLastOrderAt"),
+        customerSpent = r.optLong("customerSpent", 0L),
       )
     }
   }
