@@ -251,7 +251,10 @@ object OperatorReports {
     OperatorCallStatus.OTHER -> "⚪ Qo‘ng‘iroq"
   }
 
+  /** Samsung: yymmdd_hhmmss. Many other dialers: yyyyMMddHHmmss, optionally with separators. */
   private val STAMP = Regex("""(?<!\d)(\d{2})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})(?!\d)""")
+  private val LONG_STAMP = Regex("""(?<!\d)(20\d{2})[-_.]?(\d{2})[-_.]?(\d{2})[-_ .T]?(\d{2})[-_.:]?(\d{2})[-_.:]?(\d{2})(?!\d)""")
+  private val PHONE = Regex("""\+?\d{9,15}""")
   private val RECORDING_PREFIXES = listOf("Qo‘ng‘iroqni yozib olish", "Qo'ng'iroqni yozib olish", "Call recording", "Запись вызова", "Запись разговора")
 
   private fun withoutPrefix(text: String): String {
@@ -260,37 +263,50 @@ object OperatorReports {
     return result.trim().trim('_', '-', ' ')
   }
 
-  /** Samsung names recordings "… +998901234567_260917_095857.m4a" (number or contact name, yymmdd_hhmmss). */
-  fun parseRecordingName(name: String, tz: TimeZone): Pair<String?, Long?> {
-    val stamp = STAMP.findAll(name).lastOrNull()
-    val at = stamp?.groupValues?.let { g ->
-      val (yy, mo, dd, hh, mi, ss) = g.drop(1).map { it.toInt() }
-      if (mo !in 1..12 || dd !in 1..31 || hh > 23 || mi > 59 || ss > 59) null
-      else Calendar.getInstance(tz, Locale.ROOT).apply { clear(); set(2000 + yy, mo - 1, dd, hh, mi, ss) }.timeInMillis
-    }
-    val before = if (stamp != null) name.substring(0, stamp.range.first) else name
-    val phone = Regex("""\+?\d{9,15}""").findAll(before).lastOrNull()?.value
-    return Pair(phone, at)
+  /** A recording time found in a file name; [canonical] is always yymmdd_hhmmss. */
+  private class Stamp(val range: IntRange, val year: Int, val month: Int, val day: Int, val hour: Int, val minute: Int, val second: Int) {
+    val canonical: String get() = String.format(Locale.ROOT, "%02d%02d%02d_%02d%02d%02d", year % 100, month, day, hour, minute, second)
   }
 
-  private operator fun <T> List<T>.component6(): T = this[5]
+  /** The last valid time stamp in [text], in either format. */
+  private fun stamp(text: String): Stamp? = listOf(STAMP, LONG_STAMP).flatMap { regex ->
+    regex.findAll(text).mapNotNull { m ->
+      val g = m.groupValues.drop(1).map { it.toInt() }
+      val year = if (g[0] < 100) 2000 + g[0] else g[0]
+      if (g[1] !in 1..12 || g[2] !in 1..31 || g[3] > 23 || g[4] > 59 || g[5] > 59) null
+      else Stamp(m.range, year, g[1], g[2], g[3], g[4], g[5])
+    }.toList()
+  }.maxWithOrNull(compareBy<Stamp> { it.range.last }.thenByDescending { it.range.last - it.range.first })
+
+  /**
+   * Samsung names recordings "… +998901234567_260917_095857.m4a" (number or contact name, yymmdd_hhmmss);
+   * other phones use "…_20260917095857". The time is never mistaken for the caller's number.
+   */
+  fun parseRecordingName(name: String, tz: TimeZone): Pair<String?, Long?> {
+    val base = name.substringBeforeLast('.')
+    val stamp = stamp(base)
+    val at = stamp?.let { Calendar.getInstance(tz, Locale.ROOT).apply { clear(); set(it.year, it.month - 1, it.day, it.hour, it.minute, it.second) }.timeInMillis }
+    val rest = if (stamp != null) base.substring(0, stamp.range.first) + " " + base.substring(stamp.range.last + 1) else base
+    val phone = PHONE.findAll(rest).lastOrNull()?.value
+    return Pair(phone, at)
+  }
 
   /** The contact name Samsung put into the file name ("Aziz aka"), when there is no number. */
   fun recordingLabel(name: String): String? {
     val base = name.substringBeforeLast('.')
-    val stamp = STAMP.findAll(base).lastOrNull()
+    val stamp = stamp(base)
     val label = withoutPrefix(if (stamp != null) base.substring(0, stamp.range.first) else base)
-    return label.takeIf { it.isNotEmpty() && Regex("""\+?\d{9,15}""").find(it) == null }
+    return label.takeIf { it.isNotEmpty() && PHONE.find(it) == null }
   }
 
   /** "Qo‘ng‘iroqni yozib olish +998901234567_260917_153114.m4a" -> "+998901234567_260917_153114.m4a". */
   fun recordingFileName(original: String, phone: String?): String {
     val ext = original.substringAfterLast('.', "").takeIf { it.length in 1..5 && it.all(Char::isLetterOrDigit) }?.let { ".${it.lowercase()}" } ?: ""
     val base = if (ext.isEmpty()) original else original.substringBeforeLast('.')
-    val stamp = STAMP.findAll(base).lastOrNull()
+    val stamp = stamp(base)
     val label = compactPhone(phone) ?: withoutPrefix(if (stamp != null) base.substring(0, stamp.range.first) else base)
-    val safe = label.replace(Regex("""[\\/:*?"<>|\r\n]"""), "_").take(60)
-    val name = listOfNotNull(safe.takeIf { it.isNotEmpty() }, stamp?.value).joinToString("_")
+    val safe = label.replace(Regex("""[\/:*?"<>|\r\n]"""), "_").take(60)
+    val name = listOfNotNull(safe.takeIf { it.isNotEmpty() }, stamp?.canonical).joinToString("_")
     return (name.ifEmpty { "ovoz" } + ext).take(100)
   }
 
@@ -348,8 +364,9 @@ object OperatorReports {
    * (number without spaces, with the contact or customer name) at the bottom.
    */
   fun recordingCaptionHtml(fileName: String, recordedAt: Long, call: OperatorCallView?, tz: TimeZone,
-    managers: List<String> = emptyList(), filePhone: String? = null): String {
+    managers: List<String> = emptyList(), filePhone: String? = null, header: String? = null, extraTag: String? = null): String {
     val lines = ArrayList<String>()
+    header?.let { lines.add(it) }
     if (managers.isNotEmpty()) lines.add("👔 Menejer: " + managers.joinToString(", ") { esc(it.trim().take(40)) })
     val at = call?.startedAt ?: recordedAt
     val icon = when (call?.direction) { "out" -> "📤"; "in" -> "📥"; else -> "🎙" }
@@ -357,7 +374,7 @@ object OperatorReports {
     if (call != null && call.talkSeconds > 0) facts.add(duration(call.talkSeconds))
     call?.orderId?.let { facts.add("🧾 #${esc(it.take(40))}") }
     lines.add(facts.joinToString(" · "))
-    lines.add(tags(listOf("ovoz"), at, tz, null))
+    lines.add(tags(listOfNotNull("ovoz", extraTag), at, tz, null))
     val number = compactPhone(call?.phone) ?: compactPhone(filePhone)
     val name = call?.let { displayName(it) } ?: recordingLabel(fileName)
     lines.add(listOfNotNull(number, name?.let { "<b>${esc(it.take(60))}</b>" }).joinToString(" · ").ifEmpty { "Yashirin raqam" })
@@ -389,6 +406,25 @@ object OperatorReports {
       else "🟡 <b>Quvvatlash to‘xtadi</b>: $level%. Telefonni quvvatga ulang."
     return first + "\n" + tags(listOf("ogohlantirish"), at, tz, null)
   }
+
+  /** First line of a recording made before the app was set up and sent later. */
+  fun oldRecordingHeader(recordedAt: Long, tz: TimeZone): String =
+    "📦 <b>ESKI YOZUV</b> · ${OperatorSchedule.date(recordedAt, tz)} ${OperatorSchedule.clock(recordedAt, tz)}\n" +
+      "Ilova sozlanishidan oldin yozilgan, hozir yuborildi."
+
+  /** First line of a recording caption corrected after it was sent with a wrong number. */
+  const val CORRECTED_RECORDING_HEADER = "♻️ <b>Tuzatildi</b>: bu yozuv avval noto‘g‘ri raqam (sana) bilan yuborilgan edi."
+
+  /** Replaces a false "recording missing" alert once the recording turned out to have been sent. */
+  fun audioFoundHtml(call: OperatorCallView, tz: TimeZone): String = listOf(
+    "✅ <b>Ovoz yozuvi bor edi</b> · ${OperatorSchedule.clock(call.startedAt, tz)}",
+    "${who(call)} · suhbat ${duration(call.talkSeconds)}",
+    "♻️ Tuzatildi: «Ovoz yozuvi kelmadi» ogohlantirishi xato edi — yozuv ovoz guruhiga yuborilgan.",
+    tags(listOf("tuzatildi"), call.startedAt, tz, call.shiftIndex),
+  ).joinToString("\n")
+
+  /** Names from non-Samsung dialers (yyyyMMddHHmmss) that 2.2.3 and older misread as the caller's number. */
+  fun usesLongStamp(name: String): Boolean = name.substringBeforeLast('.').let { LONG_STAMP.containsMatchIn(it) && !STAMP.containsMatchIn(it) }
 
   fun missingAudioHtml(call: OperatorCallView, tz: TimeZone): String = listOf(
     "🟡 <b>Ovoz yozuvi kelmadi</b> · ${OperatorSchedule.clock(call.startedAt, tz)}",

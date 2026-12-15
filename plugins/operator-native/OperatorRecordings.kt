@@ -18,10 +18,12 @@ import java.io.IOException
 import java.util.Locale
 import java.util.UUID
 
-data class OperatorAudioFile(val uri: String, val name: String, val size: Long, val modified: Long)
+data class OperatorAudioFile(val uri: String, val name: String, val size: Long, val modified: Long,
+  /** Made before the app was set up and sent later (one-time catch-up). */
+  val old: Boolean = false, val state: String = "")
 
 /** Durable outbox. A successful initial folder inventory is REQUIRED before configuration saves. */
-class OperatorRecordings(private val context: Context, private val inventorySource: ((String) -> List<OperatorAudioFile>)? = null) : SQLiteOpenHelper(context, "operator_recordings_v1.db", null, 2) {
+class OperatorRecordings(private val context: Context, private val inventorySource: ((String) -> List<OperatorAudioFile>)? = null) : SQLiteOpenHelper(context, "operator_recordings_v1.db", null, 3) {
   companion object {
     val lock = Any()
     private val AUDIO = setOf("m4a", "mp3", "amr", "aac", "wav", "ogg", "opus", "3gp", "flac", "mp4")
@@ -58,11 +60,12 @@ class OperatorRecordings(private val context: Context, private val inventorySour
   }
 
   override fun onCreate(db: SQLiteDatabase) {
-    db.execSQL("CREATE TABLE recordings (baseline TEXT NOT NULL, uri TEXT NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL, modified INTEGER NOT NULL, first_seen INTEGER NOT NULL, stable_since INTEGER NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_attempt INTEGER NOT NULL DEFAULT 0, sent_at INTEGER, message_id INTEGER, error TEXT, deleted_at INTEGER, PRIMARY KEY(baseline,uri))")
+    db.execSQL("CREATE TABLE recordings (baseline TEXT NOT NULL, uri TEXT NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL, modified INTEGER NOT NULL, first_seen INTEGER NOT NULL, stable_since INTEGER NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_attempt INTEGER NOT NULL DEFAULT 0, sent_at INTEGER, message_id INTEGER, error TEXT, deleted_at INTEGER, old INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(baseline,uri))")
     db.execSQL("CREATE INDEX recordings_queue ON recordings(baseline,state,next_attempt)")
   }
   override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
     if (oldVersion < 2) db.execSQL("ALTER TABLE recordings ADD COLUMN deleted_at INTEGER")
+    if (oldVersion < 3) db.execSQL("ALTER TABLE recordings ADD COLUMN old INTEGER NOT NULL DEFAULT 0")
   }
 
   fun inventory(folder: String): List<OperatorAudioFile> {
@@ -220,9 +223,50 @@ class OperatorRecordings(private val context: Context, private val inventorySour
   fun readyForDelivery(telegram: JSONObject, limit: Int = 20): List<OperatorAudioFile> = synchronized(lock) {
     if (!telegram.optBoolean("enabled") || !configured(telegram)) return@synchronized emptyList()
     val list = ArrayList<OperatorAudioFile>()
-    readableDatabase.rawQuery("SELECT uri,name,size,modified FROM recordings WHERE baseline=? AND state='pending' ORDER BY first_seen LIMIT ?",
+    // New recordings first; the one-time catch-up of old ones follows, oldest first.
+    readableDatabase.rawQuery("SELECT uri,name,size,modified,old FROM recordings WHERE baseline=? AND state='pending' ORDER BY old, CASE WHEN old=1 THEN modified ELSE first_seen END LIMIT ?",
       arrayOf(telegram.optString("_baseline"), limit.toString())).use {
-      while (it.moveToNext()) list.add(OperatorAudioFile(it.getString(0), it.getString(1), it.getLong(2), it.getLong(3)))
+      while (it.moveToNext()) list.add(OperatorAudioFile(it.getString(0), it.getString(1), it.getLong(2), it.getLong(3), it.getInt(4) == 1))
+    }
+    list
+  }
+
+  /**
+   * Once per setup: recordings that already existed when the app was set up (state 'ignored') and were
+   * made in the last [days] days are queued, marked old. Returns how many were queued.
+   */
+  fun backfillOnce(telegram: JSONObject, days: Int, now: Long = System.currentTimeMillis()): Int = synchronized(lock) {
+    if (!telegram.optBoolean("enabled") || !configured(telegram)) return@synchronized 0
+    val baseline = telegram.optString("_baseline").takeIf { it.isNotBlank() } ?: return@synchronized 0
+    val prefs = context.getSharedPreferences("operator_recordings_v1", Context.MODE_PRIVATE)
+    if (prefs.getBoolean("backfill:$baseline", false)) return@synchronized 0
+    val existing = inventory(telegram.getString("folderUri")).associateBy { it.uri }
+    val db = writableDatabase
+    var queued = 0
+    db.beginTransaction()
+    try {
+      db.rawQuery("SELECT uri,size,modified FROM recordings WHERE baseline=? AND state='ignored' AND modified>=? AND modified<?",
+        arrayOf(baseline, (now - days * 86_400_000L).toString(), telegram.optLong("_baselineAt", now).toString())).use {
+        while (it.moveToNext()) {
+          val file = existing[it.getString(0)] ?: continue
+          if (file.size <= 0 || OperatorRecordingPolicy.isTooLarge(file.size)) continue
+          db.update("recordings", ContentValues().apply { put("state", "pending"); put("old", 1); put("size", file.size); put("modified", file.modified) },
+            "baseline=? AND uri=?", arrayOf(baseline, file.uri))
+          queued++
+        }
+      }
+      db.setTransactionSuccessful()
+    } finally { db.endTransaction() }
+    prefs.edit().putBoolean("backfill:$baseline", true).commit()
+    queued
+  }
+
+  /** Recordings of this setup handed to Telegram since [since] (state 'queued' or 'sent'). */
+  fun handedOverSince(telegram: JSONObject, since: Long): List<OperatorAudioFile> = synchronized(lock) {
+    val list = ArrayList<OperatorAudioFile>()
+    readableDatabase.rawQuery("SELECT uri,name,size,modified,old,state FROM recordings WHERE baseline=? AND state IN ('queued','sent') AND first_seen>=?",
+      arrayOf(telegram.optString("_baseline"), since.toString())).use {
+      while (it.moveToNext()) list.add(OperatorAudioFile(it.getString(0), it.getString(1), it.getLong(2), it.getLong(3), it.getInt(4) == 1, it.getString(5)))
     }
     list
   }

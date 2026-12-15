@@ -142,5 +142,24 @@ fun main() {
   val (namedPhone, namedAt) = r.parseRecordingName("Qo‘ng‘iroqni yozib olish Aziz aka_260917_101500.m4a", tz)
   expect("contact-named recordings still give the time", namedPhone == null && namedAt == at(2026, 9, 17, 10, 15))
   expect("unrelated names give nothing", r.parseRecordingName("voice.m4a", tz) == Pair<String?, Long?>(null, null))
+  // Non-Samsung dialers: yyyyMMddHHmmss must never be read as the caller's number.
+  val (longPhone, longAt) = r.parseRecordingName("20261215095439.m4a", tz)
+  expect("long stamp alone is a time, not a number", longPhone == null && longAt == at(2026, 12, 15, 9, 54, 39))
+  val (longNumber, longNumberAt) = r.parseRecordingName("Call recording +998979762696_20261215095439.m4a", tz)
+  expect("number before a long stamp", longNumber == "+998979762696" && longNumberAt == at(2026, 12, 15, 9, 54, 39))
+  val (afterNumber, afterAt) = r.parseRecordingName("20261215095439_998979762696.mp3", tz)
+  expect("number after a long stamp", afterNumber == "998979762696" && afterAt == at(2026, 12, 15, 9, 54, 39))
+  val (dashed, dashedAt) = r.parseRecordingName("Izzatillo Aka 2026-12-15 09-54-39.m4a", tz)
+  expect("separated long stamp with a contact name", dashed == null && dashedAt == at(2026, 12, 15, 9, 54, 39))
+  expect("long stamps are renamed to the Samsung format", r.recordingFileName("20261215095439.m4a", "998979762696") == "+998979762696_261215_095439.m4a")
+  expect("contact label before a long stamp", r.recordingLabel("Izzatillo Aka_20261215095439.m4a") == "Izzatillo Aka")
+  expect("misread names are detected", r.usesLongStamp("20261215095439.m4a") && !r.usesLongStamp(samsungName))
+  val oldCaption = r.recordingCaptionHtml("20261208101500.m4a", at(2026, 12, 8, 10, 15), null, tz, filePhone = null,
+    header = r.oldRecordingHeader(at(2026, 12, 8, 10, 15), tz), extraTag = "eski")
+  expect("old recordings say they are old", oldCaption.startsWith("📦 <b>ESKI YOZUV</b> · 08.12.2026 10:15\nIlova sozlanishidan oldin yozilgan, hozir yuborildi.\n") &&
+    "#ovoz081226 #eski081226" in oldCaption)
+  val fixedCaption = r.recordingCaptionHtml(samsungName, started, null, tz, header = r.CORRECTED_RECORDING_HEADER)
+  expect("corrected recordings say so", fixedCaption.startsWith("♻️ <b>Tuzatildi</b>"))
+  expect("a number starting with 20 is not a stamp", r.parseRecordingName("Qo‘ng‘iroqni yozib olish +998201234567_261215_095439.m4a", tz).first == "+998201234567")
   println("$checks operator schedule and report checks passed")
 }

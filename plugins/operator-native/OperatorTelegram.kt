@@ -106,6 +106,12 @@ class OperatorTelegram(
       if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null
     }
 
+  @Synchronized fun chatsFor(key: String): List<String> {
+    val list = ArrayList<String>()
+    readableDatabase.rawQuery("SELECT chat FROM outbox WHERE key=? AND message_id IS NOT NULL", arrayOf(key)).use { while (it.moveToNext()) list.add(it.getString(0)) }
+    return list
+  }
+
   /** Message links exist for supergroups only (IDs starting with -100). */
   fun messageLink(key: String, chat: String): String? {
     if (!chat.startsWith("-100")) return null

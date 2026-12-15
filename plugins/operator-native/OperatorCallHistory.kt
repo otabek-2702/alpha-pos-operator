@@ -396,12 +396,46 @@ class OperatorCallHistory(private val context: Context) : SQLiteOpenHelper(conte
 
   /** The best call for a Samsung recording: same number (if known) and closest start. */
   @Synchronized fun findForRecording(phone: String?, at: Long): JSONObject? {
-    val candidates = if (!phone.isNullOrBlank()) query("SELECT json FROM calls WHERE phone=? AND started>=? AND started<=?",
-      arrayOf(normalized(phone), (at - 3 * 3_600_000L).toString(), (at + 5 * 60_000L).toString()))
-      else between(at - 3 * 3_600_000L, at + 5 * 60_000L)
-    return candidates.filter { it.optString("outcome") == "answered" }
+    fun fitting(list: List<JSONObject>) = list.filter { it.optString("outcome") == "answered" }
       .filter { call -> val end = call.getLong("startedAt") + call.optLong("talkSeconds") * 1000L + 120_000L; at <= end && at >= call.getLong("startedAt") - 120_000L }
-      .minByOrNull { kotlin.math.abs(it.getLong("startedAt") - at) }
+    val byTime = { fitting(between(at - 3 * 3_600_000L, at + 5 * 60_000L)) }
+    if (phone.isNullOrBlank()) return byTime().minByOrNull { kotlin.math.abs(it.getLong("startedAt") - at) }
+    val byPhone = fitting(query("SELECT json FROM calls WHERE phone=? AND started>=? AND started<=?",
+      arrayOf(normalized(phone), (at - 3 * 3_600_000L).toString(), (at + 5 * 60_000L).toString())))
+    if (byPhone.isNotEmpty()) return byPhone.minByOrNull { kotlin.math.abs(it.getLong("startedAt") - at) }
+    // The file name's number may be missing or differently formatted: use the time only when it is unambiguous.
+    return byTime().singleOrNull()
+  }
+
+  /**
+   * For a recording made before the app was set up (no ledger row): the answered call around [at]
+   * straight from Android's call log, by number, or by time when only one call fits.
+   */
+  @Synchronized fun callLogMatch(phone: String?, at: Long): JSONObject? {
+    val projection = arrayOf(CallLog.Calls._ID, CallLog.Calls.NUMBER, CallLog.Calls.DATE, CallLog.Calls.DURATION, CallLog.Calls.TYPE)
+    val rows = ArrayList<JSONObject>()
+    try {
+      context.contentResolver.query(CallLog.Calls.CONTENT_URI, projection, "${CallLog.Calls.DATE} >= ? AND ${CallLog.Calls.DATE} <= ?",
+        arrayOf((at - 3 * 3_600_000L).toString(), (at + 5 * 60_000L).toString()), null)?.use {
+        while (it.moveToNext()) {
+          val type = it.getInt(4)
+          val talk = it.getLong(3).coerceAtLeast(0L)
+          if (type != CallLog.Calls.INCOMING_TYPE && !(type == CallLog.Calls.OUTGOING_TYPE && talk > 0L)) continue
+          val number = it.getString(1) ?: ""
+          val record = JSONObject().put("id", "calllog-${it.getLong(0)}").put("phone", number)
+            .put("direction", if (type == CallLog.Calls.OUTGOING_TYPE) "out" else "in").put("outcome", "answered")
+            .put("startedAt", it.getLong(2)).put("talkSeconds", talk)
+          readableDatabase.rawQuery("SELECT name FROM names WHERE phone=?", arrayOf(normalized(number))).use { names ->
+            if (names.moveToFirst()) record.put("customerName", names.getString(0))
+          }
+          rows.add(record)
+        }
+      }
+    } catch (_: SecurityException) { return null }
+    val fitting = rows.filter { call -> val start = call.getLong("startedAt"); at >= start - 120_000L && at <= start + call.getLong("talkSeconds") * 1000L + 120_000L }
+    val closest = { list: List<JSONObject> -> list.minByOrNull { kotlin.math.abs(it.getLong("startedAt") - at) } }
+    if (phone.isNullOrBlank()) return closest(fitting)
+    return closest(fitting.filter { normalized(it.getString("phone")) == normalized(phone) }) ?: fitting.singleOrNull()
   }
 
   /** Messages sent by 2.1.x: (chat, callId, messageId, sentRevision). */

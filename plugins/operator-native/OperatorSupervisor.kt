@@ -180,6 +180,7 @@ class OperatorSupervisor(private val context: Context, private val history: Oper
     migrateLegacy(s)
     step { reportCalls(s, now) }
     step { lifecycle(s, now) }
+    step { catchUpRecordings(s, now) }
     step { deliverRecordings(s, now) }
     step { shiftReports(s, now) }
     step { health(s, now) }
@@ -279,17 +280,48 @@ class OperatorSupervisor(private val context: Context, private val history: Oper
     if (sms.send("closed:$period:$number", number, s.closedSmsText, s.smsCap, tz)) history.update(view.id) { it.put("smsSentAt", now) }
   }
 
+  /**
+   * One-time catch-up (2.2.4): queue recordings from the 7 days before setup, marked old, and correct
+   * recordings that 2.2.3 sent with a non-Samsung time stamp read as the caller's number.
+   */
+  private fun catchUpRecordings(s: OperatorSettings, now: Long) {
+    if (!s.audioEnabled) return
+    recordings.backfillOnce(s.telegram, 7, now)
+    if (prefs.getBoolean("recording_fix_224", false)) return
+    val audio = json("audio_calls")
+    for (file in recordings.handedOverSince(s.telegram, now - 7 * OperatorSchedule.DAY_MS)) {
+      if (file.old || !OperatorReports.usesLongStamp(file.name)) continue
+      val (phone, stamped) = OperatorReports.parseRecordingName(file.name, tz)
+      val at = stamped ?: file.modified.takeIf { it > 0 } ?: continue
+      val call = history.findForRecording(phone, at) ?: continue
+      audio.put(call.getString("id"), now)
+      val view = named(OperatorCallHistory.view(call))
+      // Sent messages get their caption edited (marked as corrected); queued ones simply go out right.
+      val caption = OperatorReports.recordingCaptionHtml(file.name, at, view, tz, managerNames(s, view.startedAt), phone,
+        header = if (file.state == "sent") OperatorReports.CORRECTED_RECORDING_HEADER else null)
+      val (title, performer) = OperatorReports.recordingPlayerTitle(file.name, at, view, tz, phone)
+      telegram.postDocument("rec:${file.uri}", audioChats(s, now), file.uri, OperatorReports.recordingFileName(file.name, view.phone.ifBlank { phone }),
+        file.size, caption, revision = 2, audio = OperatorReports.isPlayableAudio(file.name), title = title, performer = performer)
+      val alertKey = "noaudio:${view.id}"
+      val alertChats = telegram.chatsFor(alertKey)
+      if (alertChats.isNotEmpty()) telegram.post(alertKey, alertChats, OperatorReports.audioFoundHtml(view, tz), 2)
+    }
+    prefs.edit().putString("audio_calls", audio.toString()).putBoolean("recording_fix_224", true).apply()
+  }
+
   private fun deliverRecordings(s: OperatorSettings, now: Long) {
     if (!s.audioEnabled) return
     val audio = json("audio_calls")
     for (file in recordings.readyForDelivery(s.telegram)) {
       val (phone, stamped) = OperatorReports.parseRecordingName(file.name, tz)
       val at = stamped ?: file.modified.takeIf { it > 0 } ?: now
-      val call = history.findForRecording(phone, at)
-      if (call != null) audio.put(call.getString("id"), now)
+      // Recordings from before setup have no ledger row: read the call straight from Android's call log.
+      val call = if (file.old) history.callLogMatch(phone, at) else history.findForRecording(phone, at)
+      if (call != null && !file.old) audio.put(call.getString("id"), now)
       val view = call?.let { named(OperatorCallHistory.view(it)) }
       val callAt = view?.startedAt ?: at
-      val caption = OperatorReports.recordingCaptionHtml(file.name, at, view, tz, managerNames(s, callAt), phone)
+      val caption = OperatorReports.recordingCaptionHtml(file.name, at, view, tz, managerNames(s, callAt), phone,
+        header = if (file.old) OperatorReports.oldRecordingHeader(callAt, tz) else null, extraTag = if (file.old) "eski" else null)
       val uploadName = OperatorReports.recordingFileName(file.name, view?.phone?.takeIf { it.isNotBlank() } ?: phone)
       val audioPlayer = OperatorReports.isPlayableAudio(file.name)
       val (title, performer) = OperatorReports.recordingPlayerTitle(file.name, at, view, tz, phone)
